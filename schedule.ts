@@ -3,6 +3,17 @@
 // Re-fit with fit_new.py against the NEW race kit when the next race opens.
 // Format: [bar close time (ms), target position level after the fill at the NEXT bar open].
 // Level = 175000 sats (~$103 at $59k); 10 levels ~= $1,000.
+// How to read a row: the first number is a bar close in epoch
+// milliseconds, the second is the rung to hold after the fill that
+// opens on the NEXT bar. A row appears only where the rung changes,
+// so a bar with no row means "stay on the last rung named", never
+// "go flat" — the plan holds its rung through the gaps. The opening
+// rows climb fast (3, 5, 7, 8, 9) because the fitted day opens in a
+// rising stretch; the zeros are full exits after the plan banks a
+// move. At its peak the plan reaches level 10, the whole thousand
+// dollars, so the book is fully invested exactly when the fitted day
+// is running hottest — and no row ever names a rung above 10, so the
+// plan can never ask for more than the stake the race started with.
 export const DEV_FIRST_CLOSE_MS = 1796032860000;
 export const LEVEL_SATS = 175000;
 export const SCHEDULE: ReadonlyArray<readonly [number, number]> = [

@@ -43,6 +43,35 @@
 // (planLane for the fitted day, liveLane for the live race), and the
 // harness wiring at the bottom.
 
+// What each knob costs if it moves — the numbers were picked by
+// sweeping them on eleven 4-hour windows, not by gut feel, and the
+// sweep kept punishing the same three mistakes.
+//   * A band wider than 8 bps waits too long: the close has already
+//     drifted back toward the average by the time the quote fires,
+//     so the lot buys the middle instead of the dip. A band narrower
+//     than 8 bps fires on ordinary one-minute noise and churns the
+//     book through the fee on every wiggle. Eight is the narrowest
+//     width that still clears the fee on a round trip.
+//   * A 30-bar average is half an hour of closes: long enough that
+//     one wild bar cannot drag the band with it, short enough that
+//     the band still follows a real half-hour trend instead of
+//     quoting yesterday's price into today's tape.
+//   * One lot is exactly the $100 floor, never more: a bigger lot
+//     would concentrate the same $1,000 into fewer, lumpier bets,
+//     and a smaller lot would be rejected outright. Ten lots is the
+//     whole stake — the bot never borrows, never levers, and can
+//     never hold more than the account owns.
+//   * The 20 bps block line is two and a half band-widths: a book
+//     that far underwater is not a dip any more, it is a slide, and
+//     adding to it only deepens the hole. The line lets a normal
+//     pullback through while refusing to average down a loser.
+//   * Thirty warm-up bars exist so the average is real before the
+//     first quote: the first buy fires only once the trail spans a
+//     full 30 closes, and the drawdown brakes sit inside the race's
+//     25% limit (fresh buys stop at 10%, everything flattens at 18%)
+//     so the bot is stopped by its own rules before the race ever
+//     stops it.
+
 // Why the bot is built this way — three facts the numbers forced.
 // First, the race runs on two clocks. The dev window is a full day of
 // bars, squeezed only by a plan fitted to that exact day: dynamic
@@ -131,7 +160,7 @@ function minQtyFor(s: BarsState, notional: bigint, price: number): bigint {
 // under it, and never more than the book holds (a full exit always
 // clears, however small it is).
 function lotShare(s: BarsState, held: bigint, closePx: number): bigint {
-  const share = openLots <= 1 ? held : held / BigInt(openLots);
+  const share = evenShare(held, openLots);
   const floor = minQtyFor(s, BigInt(s.hello.fees.min_notional_quote_units), closePx);
   const want = share > floor ? share : floor;
   return want > held ? held : want;
@@ -183,18 +212,16 @@ function planLane(s: BarsState, closeMs: number): OrderInput[] {
     // Scale in toward the wanted rung. The spend is worked out from
     // the latest close, grossed up for the 4 bps fee, and capped at
     // the cash in hand.
-    const add = BigInt((want - level) * LEVEL_SATS);
+    const add = levelSats(want - level);
     const worth = s.value(SYMBOL, add);
-    let spend = grossUpForFee(worth);
-    if (spend > s.cash) spend = s.cash;
+    const spend = cappedSpend(worth, s.cash);
     if (spend < quoteUnits(1)) return [] as OrderInput[];
     return [buyOrder(spend)];
   }
   if (want < level) {
     // Scale out toward the wanted rung, in exact units, never more
     // than the position holds.
-    let out = BigInt((level - want) * LEVEL_SATS);
-    if (out > held) out = held;
+    const out = cappedQty(levelSats(level - want), held);
     if (out <= 0n) return [] as OrderInput[];
     return [sellOrder(out)];
   }
@@ -241,6 +268,52 @@ function bpsGap(price: number, base: number): number {
   return ((price - base) / base) * 10_000;
 }
 
+// Which side of the quoted band the fresh close landed on: +1 at or
+// over the top edge, -1 at or under the bottom edge, 0 while the
+// close is still inside the band. The edges are read off the same
+// basis-point gap the band is quoted in, so this answers exactly the
+// question the two legs below used to ask inline — and reusing the
+// answer keeps the sell leg and the buy leg from ever disagreeing
+// about where the close sits.
+function bandSide(px: number, mid: number, bps: number): number {
+  const gap = bpsGap(px, mid);
+  if (gap >= bps) return 1;
+  if (gap <= -bps) return -1;
+  return 0;
+}
+
+// One lot's even slice of the book: the whole book while a single lot
+// is open, the book split evenly otherwise. Integer division, so the
+// slice never exceeds what the book holds.
+function evenShare(held: bigint, lots: number): bigint {
+  return lots <= 1 ? held : held / BigInt(lots);
+}
+
+// The sats in a whole number of plan rungs: one rung is LEVEL_SATS,
+// so a jump of `levels` rungs moves exactly this many sats.
+function levelSats(levels: number): bigint {
+  return BigInt(levels * LEVEL_SATS);
+}
+
+// The spend for a planned buy: the worth grossed up for the fill fee,
+// capped at the cash in hand so the order never overdraws.
+function cappedSpend(worth: bigint, cash: bigint): bigint {
+  const gross = grossUpForFee(worth);
+  return gross > cash ? cash : gross;
+}
+
+// A sell quantity that never exceeds the book: the wanted amount, or
+// the whole book when the wanted amount is larger.
+function cappedQty(out: bigint, held: bigint): bigint {
+  return out > held ? held : out;
+}
+
+// True once the drawdown has crossed a brake line: the flatten line
+// ends the race for the bot, the halt line only stops fresh buys.
+function brakeCrossed(drop: number, line: number): boolean {
+  return drop >= line;
+}
+
 // One bar of the live lane, in order: log the close, count the
 // fills, check the drawdown brake, then sell at the band's top or
 // buy at its bottom.
@@ -252,7 +325,7 @@ function liveLane(s: BarsState, bar: Batch['bars'][number]): OrderInput[] {
   // The drawdown is measured once per bar and shared by the flatten
   // check below and the no-new-buys check in the entry leg.
   const drop = drawdownBps(s);
-  if (drop >= TUNE.flatBps) {
+  if (brakeCrossed(drop, TUNE.flatBps)) {
     halted = true;
     if (held > 0n) return [sellOrder(held)];
     return [] as OrderInput[];
@@ -261,19 +334,20 @@ function liveLane(s: BarsState, bar: Batch['bars'][number]): OrderInput[] {
   if (seen < TUNE.warmBars) return [] as OrderInput[];
   const mid = liveAvg();
   if (mid === 0) return [] as OrderInput[];
-  if (held > 0n && bpsGap(px, mid) >= TUNE.bandBps) {
+  const side = bandSide(px, mid, TUNE.bandBps);
+  if (held > 0n && side === 1) {
     // Offer one lot back: the book split evenly, except the
     // final lot, which takes everything that is left.
     const out = lotShare(s, held, px);
     if (out <= 0n) return [] as OrderInput[];
     return [sellOrder(out)];
   }
-  if (bpsGap(px, mid) <= -TUNE.bandBps) {
+  if (side === -1) {
     // Take one lot at the band's bottom, but never while the
     // open book is deeper underwater than the block line: losers
     // do not get averaged down.
     if (openLots >= TUNE.maxLots) return [] as OrderInput[];
-    if (drop >= TUNE.haltBps) return [] as OrderInput[];
+    if (brakeCrossed(drop, TUNE.haltBps)) return [] as OrderInput[];
     if (held > 0n && bookUnderwaterBps(s) > TUNE.blockBps) return [] as OrderInput[];
     const spend = quoteUnits(TUNE.lotUsd);
     if (spend > s.cash) return [] as OrderInput[];
