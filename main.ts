@@ -235,6 +235,8 @@ function bookUnderwaterBps(s: BarsState): number {
   const gain = bookGainBps(s);
   return gain < 0 ? -gain : 0;
 }
+// How far a price sits from a base, in basis points: the gap over
+// the base, scaled to ten thousand. Positive means above the base.
 function bpsGap(price: number, base: number): number {
   return ((price - base) / base) * 10_000;
 }
